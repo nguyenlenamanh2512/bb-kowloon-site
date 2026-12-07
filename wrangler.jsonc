@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bb-kowloon",
+  "main": ".open-next/worker.js",
+  // >= 2025-04-01 fills process.env from vars/secrets (AUTH_SECRET, SITE_URL, CMS_BOOTSTRAP_*).
+  "compatibility_date": "2026-05-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+  "observability": { "enabled": true },
+  // Runtime value for dynamic pages. robots.txt/sitemap.xml are prerendered with the build-time SITE_URL (default is the same).
+  "vars": { "SITE_URL": "https://www.bbkowloon.com" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "bb-kowloon-cms",
+      // Replace with the id printed by `wrangler d1 create bb-kowloon-cms` before deploying.
+      "database_id": "00000000-0000-4000-8000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "bb-kowloon-media" }]
+}

@@ -47,6 +47,8 @@ function safeMediaUrl(value: unknown) {
 }
 
 function parseBlocks(raw: string): ContentBlock[] {
+  // All posts share one D1 row (~2 MB), so one post must not be able to fill it.
+  if (raw.length > 100_000) throw new Error("Post content is too long (over 100 KB). Split it into several posts.");
   const source = JSON.parse(raw) as unknown;
   if (!Array.isArray(source)) throw new Error("Invalid content blocks.");
 

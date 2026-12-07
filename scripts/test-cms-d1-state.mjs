@@ -1,8 +1,8 @@
-// Self-check for lib/cms-d1-state.ts against a local D1 (Miniflare).
+// Self-check for lib/cms-d1-state.ts against a local D1 (wrangler getPlatformProxy).
 // Run: npm run test:d1
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { getPlatformProxy } from "wrangler";
 
 import {
   appendAuthAudit,
@@ -11,14 +11,11 @@ import {
   writeState,
 } from "../lib/cms-d1-state.ts";
 
-const mf = new Miniflare({
-  modules: true,
-  script: "export default { fetch: () => new Response('ok') }",
-  d1Databases: ["DB"],
-});
+// In-memory D1 from the DB binding in wrangler.jsonc.
+const proxy = await getPlatformProxy({ persist: false });
 
 try {
-  const db = await mf.getD1Database("DB");
+  const db = proxy.env.DB;
   const schema = await readFile(new URL("../migrations/0001_cms.sql", import.meta.url), "utf8");
   for (const statement of schema.split(";").map((s) => s.replace(/--.*$/gm, "").trim()).filter(Boolean)) {
     await db.prepare(statement).run();
@@ -47,5 +44,5 @@ try {
 
   console.log("cms-d1-state: all checks passed");
 } finally {
-  await mf.dispose();
+  await proxy.dispose();
 }

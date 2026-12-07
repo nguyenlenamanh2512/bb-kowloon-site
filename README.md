@@ -10,7 +10,7 @@ Website doanh nghiệp BB Kowloon, xây dựng bằng Next.js 16, React 19, Type
 
 - Docker/Node.js trên Ubuntu VPS (Hostinger hoặc nhà cung cấp VPS khác).
 - Docker Swarm trên một hoặc nhiều máy Ubuntu.
-- Cloudflare Workers bằng Vinext và Wrangler.
+- Cloudflare Workers bằng OpenNext (Next.js thật) và Wrangler, dữ liệu CMS trong D1, ảnh trong R2.
 
 Xem `DEPLOYMENT-CHANGES.md` để biết chính xác các thay đổi so với source cũ.
 
@@ -160,29 +160,47 @@ Stack mặc định chạy một replica, rolling update từng replica và tự
 
 ## Deploy trực tiếp lên Cloudflare Workers
 
-Worker tên `bb-kowloon`, build bằng Vinext. Khi chạy trên Cloudflare, CMS lưu trong **D1** (binding `DB`, một dòng JSON có kiểm tra `revision` để hai request không ghi đè nhau) và ảnh upload lưu trong **R2** (binding `BUCKET`, key `uploads/<tên file>`). Chạy Docker/Node vẫn dùng `storage/cms-data.json` như cũ.
+Worker tên `bb-kowloon`, build bằng [OpenNext](https://opennext.js.org/cloudflare) (`@opennextjs/cloudflare`): chạy chính Next.js trên Workers. Cấu hình nằm ở `wrangler.jsonc` và `open-next.config.ts`. Khi chạy trên Cloudflare, CMS lưu trong **D1** (binding `DB`, một dòng JSON có kiểm tra `revision` để hai request không ghi đè nhau) và ảnh upload lưu trong **R2** (binding `BUCKET`, key `uploads/<tên file>`). Chạy Docker/Node (`npm run build:node`) vẫn dùng `storage/cms-data.json` như cũ.
 
 Tạo tài nguyên lần đầu:
 
 ```bash
 npm ci
 npx wrangler login
-npx wrangler d1 create bb-kowloon-cms          # ghi lại database_id
+npx wrangler d1 create bb-kowloon-cms          # chép database_id vào wrangler.jsonc
 npx wrangler r2 bucket create bb-kowloon-media
-npx wrangler d1 execute bb-kowloon-cms --remote --file migrations/0001_cms.sql
+npx wrangler d1 migrations apply bb-kowloon-cms --remote
 ```
 
-Build và deploy (`CLOUDFLARE_D1_DATABASE_ID` là id ở trên):
+Chuyển dữ liệu từ site Docker (thư mục chép từ volume `cms_data`: `cms-data.json`, `auth-audit.log`, `uploads/`) **trước khi** mở site, nếu không lần truy cập đầu sẽ tạo dữ liệu mẫu:
 
 ```bash
-SITE_URL=https://www.bbkowloon.com CLOUDFLARE_D1_DATABASE_ID=<id> npm run build:cloudflare
-npm run deploy:cloudflare
-npx wrangler secret put AUTH_SECRET --name bb-kowloon
+npm run import:cloudflare -- <thư-mục-export> --remote   # bỏ --remote để thử với bản local
 ```
 
-Với D1 trống, đặt thêm secret `CMS_BOOTSTRAP_USERNAME`, `CMS_BOOTSTRAP_DISPLAY_NAME`, `CMS_BOOTSTRAP_PASSWORD` để tạo admin đầu tiên. Ở production, ứng dụng từ chối chạy khi `AUTH_SECRET` trống hoặc là giá trị mẫu.
+Build và deploy (đặt secret trước, nếu không đăng nhập sẽ lỗi 500):
 
-Kiểm tra lớp D1: `npm run test:d1`. Chạy thử Worker ở máy: sau `build:cloudflare`, tạo `dist/server/.dev.vars` chứa các biến trên, chạy migration với `--local --persist-to .wrangler/state --config dist/server/wrangler.json`, rồi `npx wrangler dev --config dist/server/wrangler.json --local --persist-to .wrangler/state`.
+```bash
+npm run build:cloudflare
+npm run deploy:cloudflare
+npx wrangler secret put AUTH_SECRET --name bb-kowloon   # chuỗi ngẫu nhiên >= 32 ký tự
+```
+
+`SITE_URL` đặt ở `vars` trong `wrangler.jsonc`. Chỉ khi D1 trống mới cần secret `CMS_BOOTSTRAP_USERNAME`, `CMS_BOOTSTRAP_DISPLAY_NAME`, `CMS_BOOTSTRAP_PASSWORD` (xoá chúng sau khi có admin). Ở production, ứng dụng từ chối chạy khi `AUTH_SECRET` trống, ngắn hơn 32 ký tự hoặc là giá trị mẫu. Cần gói **Workers Paid**: băm mật khẩu (scrypt) vượt giới hạn CPU 10 ms của gói Free. Nên thêm Rate limiting rule cho `POST /login` trong Cloudflare.
+
+Chạy thử Worker ở máy (Windows chạy được, OpenNext khuyên dùng WSL):
+
+```bash
+# .dev.vars (không commit): AUTH_SECRET=..., CMS_BOOTSTRAP_USERNAME=..., CMS_BOOTSTRAP_DISPLAY_NAME=..., CMS_BOOTSTRAP_PASSWORD=...
+npx wrangler d1 migrations apply bb-kowloon-cms --local --persist-to .wrangler/state
+npm run build:cloudflare
+npm run preview:cloudflare -- --port 8787
+npm run test:d1      # lớp D1 (D1 tạm trong bộ nhớ)
+npm run test:rich-text   # bộ lọc HTML của bài viết
+npm run test:e2e     # 39 kịch bản admin/đăng nhập/upload với Worker đang chạy
+```
+
+`npm run dev` cũng có D1/R2 local nhờ `initOpenNextCloudflareForDev()` trong `next.config.ts`.
 
 Khi kết nối repository trong Cloudflare Workers Builds, dùng đúng cấu hình:
 
@@ -192,7 +210,7 @@ Deploy command: npm run deploy:cloudflare
 Root directory: /
 ```
 
-Không dùng `pnpm run build`. Source mới chỉ giữ `package-lock.json`, vì vậy Cloudflare phải hiển thị bước cài đặt bằng npm. Đặt build variable `SITE_URL=https://www.bbkowloon.com` và `CLOUDFLARE_D1_DATABASE_ID` trong Cloudflare.
+Không dùng `pnpm run build`. Source chỉ giữ `package-lock.json`, vì vậy Cloudflare phải hiển thị bước cài đặt bằng npm.
 
 Trong CI, dùng `CLOUDFLARE_API_TOKEN` và `CLOUDFLARE_ACCOUNT_ID` thay cho `wrangler login`. Sau khi Worker được tạo, gắn custom domain trong Cloudflare Dashboard.
 

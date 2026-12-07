@@ -2,7 +2,10 @@
 // Run: start `wrangler dev` (see README), then `npm run test:e2e`. Creates throwaway posts/accounts.
 import { readFileSync } from "node:fs";
 const BASE = process.env.BASE || "http://127.0.0.1:8787";
-const vars = Object.fromEntries(readFileSync(process.argv[2] || "dist/server/.dev.vars", "utf8").trim().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2)));
+const vars = Object.fromEntries(readFileSync(process.argv[2] || ".dev.vars", "utf8").trim().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2)));
+// Real Next.js names Server Actions by hash only; map export names to ids via the build manifest.
+const ACTIONS = Object.fromEntries(Object.entries(JSON.parse(readFileSync(".next/server/server-reference-manifest.json", "utf8")).node).map(([id, v]) => [v.exportedName, id]));
+const actionField = (name) => `$ACTION_ID_${ACTIONS[name]}`;
 const ADMIN = { u: vars.CMS_BOOTSTRAP_USERNAME, p: vars.CMS_BOOTSTRAP_PASSWORD };
 const run = Date.now().toString(36);
 const NET = Math.floor(Math.random() * 250) + 1;
@@ -12,7 +15,7 @@ const check = (name, ok, detail = "") => { results.push({ ok, name, detail }); c
 class Client {
   constructor(ip) { this.ip = ip.replace(/^10.0./, `10.${NET}.`); this.cookie = ""; }
   async req(path, init = {}) {
-    const headers = { "x-forwarded-for": this.ip, ...(this.cookie ? { cookie: this.cookie } : {}), ...(init.headers || {}) };
+    const headers = { "x-forwarded-for": this.ip, "cf-connecting-ip": this.ip, ...(this.cookie ? { cookie: this.cookie } : {}), ...(init.headers || {}) };
     const r = await fetch(BASE + path, { ...init, headers, redirect: "manual" });
     for (const c of r.headers.getSetCookie()) {
       const [kv] = c.split(";");
@@ -24,13 +27,12 @@ class Client {
     return { status: r.status, location: r.headers.get("location") || "", body };
   }
   get(path) { return this.req(path); }
-  // Submit the first form on `page` whose action field ends with `#name` (vinext) or matches by position.
+  // Submit the form on `page` that carries the hidden field of Server Action `name`.
   async action(page, name, fields, files = {}) {
     const html = (await this.get(page)).body;
-    const m = html.match(new RegExp(`name="(\\$ACTION_ID_[^"]*#${name})"`));
-    if (!m) throw new Error(`action ${name} not found on ${page}`);
+    if (!ACTIONS[name] || !html.includes(`name="${actionField(name)}"`)) throw new Error(`action ${name} not found on ${page}`);
     const fd = new FormData();
-    fd.append(m[1], "");
+    fd.append(actionField(name), "");
     for (const [k, v] of Object.entries(fields)) fd.append(k, v);
     for (const [k, list] of Object.entries(files)) for (const f of [].concat(list)) fd.append(k, f);
     return this.req(page, { method: "POST", body: fd });
@@ -64,14 +66,14 @@ r = await viewer.login(viewerName, viewerPass);
 check("User đăng nhập được", r.status === 303 && !!viewer.cookie, r.location);
 r = await viewer.get("/admin");
 check("User xem được /admin", r.status === 200 && /Content library/.test(r.body));
-check("User không thấy nút Create content / Delete", !/href="\/admin\/posts\/new"/.test(r.body) && !/deletePostAction/.test(r.body));
+check("User không thấy nút Create content / Delete", !/href="\/admin\/posts\/new"/.test(r.body) && !r.body.includes(actionField("deletePostAction")));
 for (const p of ["/admin/users", "/admin/posts/new"]) {
   r = await viewer.get(p);
   check(`User mở ${p} bị chặn`, r.status >= 300 && r.status < 400 && /read-only/.test(r.location), `${r.status} ${r.location}`);
 }
 // Forge admin-only actions using action ids taken from the admin's pages.
 const adminPage = (await admin.get("/admin")).body;
-const delId = adminPage.match(/name="(\$ACTION_ID_[^"]*#deletePostAction)"/)[1];
+const delId = actionField("deletePostAction");
 const somePostId = adminPage.match(/name="id" value="([^"]+)"/)?.[1] || (adminPage.match(/<input type="hidden" name="id" value="([^"]+)"/) || [])[1];
 const postsBefore = (await admin.get("/admin")).body.match(/<tr/g)?.length;
 {
@@ -80,8 +82,7 @@ const postsBefore = (await admin.get("/admin")).body.match(/<tr/g)?.length;
 }
 const postsAfter = (await admin.get("/admin")).body.match(/<tr/g)?.length;
 check("User gửi thẳng lệnh xoá bài → bị chặn, số bài giữ nguyên", /read-only/.test(r.location) && postsBefore === postsAfter, `${r.status} ${r.location} (${postsBefore}→${postsAfter})`);
-const usersPage = (await admin.get("/admin/users")).body;
-const createId = usersPage.match(/name="(\$ACTION_ID_[^"]*#createUserAction)"/)[1];
+const createId = actionField("createUserAction");
 {
   const fd = new FormData(); fd.append(createId, "");
   for (const [k, v] of Object.entries({ username: `hack${run}`, displayName: "Hack", password: "Hack-Password-123", group: "Admin" })) fd.append(k, v);
@@ -95,6 +96,10 @@ r = await forged.get("/admin");
 check("Cookie bị sửa → coi như chưa đăng nhập", r.status === 307 && /\/login/.test(r.location), `${r.status} ${r.location}`);
 r = await new Client("10.0.0.10").login(ADMIN.u, ADMIN.p, "//evil.example/x");
 check("returnTo=//evil.example bị đổi thành /admin", r.location.endsWith("/admin"), r.location);
+for (const evil of ["/\\evil.example/x", "/\t/evil.example", "/%5Cevil.example", "javascript:alert(1)"]) {
+  r = await new Client("10.0.0.12").login(ADMIN.u, ADMIN.p, evil);
+  check(`returnTo=${JSON.stringify(evil)} không rời khỏi site`, new URL(r.location, BASE).origin === BASE, r.location);
+}
 r = await new Client("10.0.0.11").login(ADMIN.u, ADMIN.p, "/projects");
 check("returnTo=/projects được giữ", r.location.endsWith("/projects"), r.location);
 
@@ -107,7 +112,7 @@ check("Sai 4 lần → invalid, lần 5 → locked", q(last.location, "error") =
 r = await attacker.login(viewerName, viewerPass);
 check("Đang bị khoá thì mật khẩu đúng cũng bị chặn", q(r.location, "error") === "locked" && !attacker.cookie, r.location);
 r = await new Client("10.0.0.4").login(viewerName, viewerPass);
-check("Khoá theo tài khoản: IP khác cũng bị chặn", q(r.location, "error") === "locked", r.location);
+check("Khoá theo tài khoản+IP: người ở IP khác không làm khoá được chủ tài khoản", r.status === 303 && r.location.endsWith("/admin"), r.location);
 r = await new Client("10.0.0.3").login(ADMIN.u, ADMIN.p);
 check("Khoá theo IP: tài khoản khác từ IP bị khoá cũng bị chặn", q(r.location, "error") === "locked", r.location);
 r = await new Client("10.0.0.5").login(ADMIN.u, ADMIN.p);
@@ -147,6 +152,19 @@ r = await admin.action("/admin/posts/new", "savePostAction", postFields(`E2E XSS
 }));
 r = await admin.get(`/projects/e2e-xss-${run}`);
 check("HTML độc hại trong bài bị lọc", r.status === 200 && !/<script>alert|onerror=/.test(r.body), String(r.status));
+
+// ---------- Changing a password ends sessions issued before ----------
+{
+  const before = (await viewer.get("/admin")).status;
+  const page = (await admin.get("/admin/users")).body;
+  const viewerId = page.match(new RegExp(`<option value="([^"]+)">E2E Viewer(?:<!-- -->)? \\(@(?:<!-- -->)?${viewerName}(?:<!-- -->)?\\)`))[1];
+  const newPass = `Changed-Pass-${run}-xyz`;
+  r = await admin.action("/admin/users", "updateUserPasswordAction", { userId: viewerId, password: newPass, passwordConfirmation: newPass });
+  const after = await viewer.get("/admin");
+  check("Đổi mật khẩu → phiên cũ của người đó mất hiệu lực", before === 200 && q(r.location, "message") === "password-updated" && after.status === 307 && /login/.test(after.location), `${before} → ${r.location} → ${after.status}`);
+  r = await new Client("10.0.0.13").login(viewerName, newPass);
+  check("Đăng nhập bằng mật khẩu mới được", r.status === 303 && r.location.endsWith("/admin"), r.location);
+}
 
 // ---------- Deleting a logged-in user kills their session; logout ----------
 const viewer2Name = `viewer2${run}`;

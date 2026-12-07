@@ -15,9 +15,9 @@ export async function loginAction(formData: FormData) {
     ?.split(",")
     .map((value) => value.trim())
     .filter(Boolean);
-  const ipAddress = forwardedFor?.at(-1)
-    || requestHeaders.get("x-real-ip")
-    || requestHeaders.get("cf-connecting-ip")
+  // CF-Connecting-IP is set by Cloudflare's edge and cannot be supplied by the client; X-Real-IP can, so it is not used.
+  const ipAddress = requestHeaders.get("cf-connecting-ip")
+    || forwardedFor?.at(-1)
     || "unknown";
   const authentication = await authenticateUser(username, password, {
     ipAddress,
@@ -31,7 +31,7 @@ export async function loginAction(formData: FormData) {
     redirect(`/login?error=invalid&returnTo=${encodeURIComponent(returnTo)}`);
   }
 
-  await createSession(authentication.user);
+  await createSession(authentication.user, authentication.passwordVersion);
   redirect(returnTo);
 }
 

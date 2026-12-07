@@ -59,7 +59,7 @@ export async function readUploadedImage(filename: string) {
   if (bucket) {
     const stored = await bucket.get(r2Key(filename));
     if (!stored) return null;
-    return { bytes: await stored.arrayBuffer(), contentType };
+    return { bytes: stored.body, contentType };
   }
 
   try {

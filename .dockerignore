@@ -1,7 +1,9 @@
 .git
 .github
 .next
-.vinext
+.open-next
+storage
+.dev.vars*
 .wrangler
 .sites-runtime
 dist
