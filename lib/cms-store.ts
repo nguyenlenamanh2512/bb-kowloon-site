@@ -11,6 +11,14 @@ import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises
 import path from "node:path";
 
 import { projects } from "@/data/projects";
+import {
+  appendAuthAudit,
+  CmsWriteConflictError,
+  readState,
+  writeState,
+  type AuthAuditEvent,
+} from "@/lib/cms-d1-state";
+import { getD1Binding } from "@/lib/runtime-env";
 import type {
   CmsDatabase,
   CmsPost,
@@ -25,6 +33,8 @@ const dataDirectory =
   process.env.DATA_DIR || path.join(process.cwd(), "storage");
 const databasePath = path.join(dataDirectory, "cms-data.json");
 const authAuditPath = path.join(dataDirectory, "auth-audit.log");
+const CMS_STATE_KEY = "cms";
+const MAX_WRITE_ATTEMPTS = 3;
 let writeQueue: Promise<unknown> = Promise.resolve();
 
 export const MIN_PASSWORD_LENGTH = 12;
@@ -241,7 +251,7 @@ async function persist(database: CmsDatabase) {
   }
 }
 
-async function readDatabase(): Promise<CmsDatabase> {
+async function readDatabaseFile(): Promise<CmsDatabase> {
   try {
     const raw = await readFile(databasePath, "utf8");
     const database = JSON.parse(raw) as CmsDatabase;
@@ -256,12 +266,50 @@ async function readDatabase(): Promise<CmsDatabase> {
   }
 }
 
+type LoadedDatabase =
+  | { database: CmsDatabase; db: null; revision: null }
+  | { database: CmsDatabase; db: D1Database; revision: number };
+
+// Cloudflare: one D1 row. Node/Docker: cms-data.json on disk.
+async function loadDatabase(): Promise<LoadedDatabase> {
+  const db = await getD1Binding();
+  if (!db) return { database: await readDatabaseFile(), db: null, revision: null };
+
+  const stored = await readState<CmsDatabase>(db, CMS_STATE_KEY);
+  if (stored && !addBootstrapAdminIfNeeded(stored.value)) {
+    return { database: stored.value, db, revision: stored.revision };
+  }
+  const database = stored?.value ?? initialDatabase();
+  try {
+    const revision = await writeState(db, CMS_STATE_KEY, database, stored?.revision ?? null);
+    return { database, db, revision };
+  } catch (error) {
+    if (!(error instanceof CmsWriteConflictError)) throw error;
+    return loadDatabase(); // another request initialised it first; use theirs
+  }
+}
+
+async function readDatabase(): Promise<CmsDatabase> {
+  return (await loadDatabase()).database;
+}
+
 async function mutate<T>(operation: (database: CmsDatabase) => T | Promise<T>) {
   const next = writeQueue.then(async () => {
-    const database = await readDatabase();
-    const result = await operation(database);
-    await persist(database);
-    return result;
+    for (let attempt = 1; ; attempt++) {
+      const loaded = await loadDatabase();
+      const result = await operation(loaded.database);
+      if (!loaded.db) {
+        await persist(loaded.database);
+        return result;
+      }
+      try {
+        await writeState(loaded.db, CMS_STATE_KEY, loaded.database, loaded.revision);
+        return result;
+      } catch (error) {
+        // Another isolate wrote first: re-run the operation on the fresh data.
+        if (!(error instanceof CmsWriteConflictError) || attempt >= MAX_WRITE_ATTEMPTS) throw error;
+      }
+    }
   });
   writeQueue = next.catch(() => undefined);
   return next;
@@ -305,16 +353,13 @@ function cleanupLoginAttempts(attempts: Record<string, LoginAttemptState>, now: 
     .forEach(([key]) => delete attempts[key]);
 }
 
-type AuthAuditEvent = {
-  timestamp: string;
-  outcome: "success" | "invalid" | "locked";
-  username: string;
-  ipAddress: string;
-  userAgent: string;
-};
-
 async function writeAuthAudit(event: AuthAuditEvent) {
   try {
+    const db = await getD1Binding();
+    if (db) {
+      await appendAuthAudit(db, event);
+      return;
+    }
     await mkdir(dataDirectory, { recursive: true });
     await appendFile(authAuditPath, `${JSON.stringify(event)}\n`, {
       encoding: "utf8",

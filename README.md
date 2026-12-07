@@ -160,14 +160,29 @@ Stack mặc định chạy một replica, rolling update từng replica và tự
 
 ## Deploy trực tiếp lên Cloudflare Workers
 
-Nhánh triển khai Cloudflare hiện có được giữ riêng để không ảnh hưởng Docker:
+Worker tên `bb-kowloon`, build bằng Vinext. Khi chạy trên Cloudflare, CMS lưu trong **D1** (binding `DB`, một dòng JSON có kiểm tra `revision` để hai request không ghi đè nhau) và ảnh upload lưu trong **R2** (binding `BUCKET`, key `uploads/<tên file>`). Chạy Docker/Node vẫn dùng `storage/cms-data.json` như cũ.
+
+Tạo tài nguyên lần đầu:
 
 ```bash
 npm ci
 npx wrangler login
-SITE_URL=https://ten-mien-cua-ban.com npm run build:cloudflare
-npm run deploy:cloudflare
+npx wrangler d1 create bb-kowloon-cms          # ghi lại database_id
+npx wrangler r2 bucket create bb-kowloon-media
+npx wrangler d1 execute bb-kowloon-cms --remote --file migrations/0001_cms.sql
 ```
+
+Build và deploy (`CLOUDFLARE_D1_DATABASE_ID` là id ở trên):
+
+```bash
+SITE_URL=https://www.bbkowloon.com CLOUDFLARE_D1_DATABASE_ID=<id> npm run build:cloudflare
+npm run deploy:cloudflare
+npx wrangler secret put AUTH_SECRET --name bb-kowloon
+```
+
+Với D1 trống, đặt thêm secret `CMS_BOOTSTRAP_USERNAME`, `CMS_BOOTSTRAP_DISPLAY_NAME`, `CMS_BOOTSTRAP_PASSWORD` để tạo admin đầu tiên. Ở production, ứng dụng từ chối chạy khi `AUTH_SECRET` trống hoặc là giá trị mẫu.
+
+Kiểm tra lớp D1: `npm run test:d1`. Chạy thử Worker ở máy: sau `build:cloudflare`, tạo `dist/server/.dev.vars` chứa các biến trên, chạy migration với `--local --persist-to .wrangler/state --config dist/server/wrangler.json`, rồi `npx wrangler dev --config dist/server/wrangler.json --local --persist-to .wrangler/state`.
 
 Khi kết nối repository trong Cloudflare Workers Builds, dùng đúng cấu hình:
 
@@ -177,7 +192,7 @@ Deploy command: npm run deploy:cloudflare
 Root directory: /
 ```
 
-Không dùng `pnpm run build`. Source mới chỉ giữ `package-lock.json`, vì vậy Cloudflare phải hiển thị bước cài đặt bằng npm. Có thể đặt build variable `SITE_URL=https://ten-mien-cua-ban.com` trong Cloudflare.
+Không dùng `pnpm run build`. Source mới chỉ giữ `package-lock.json`, vì vậy Cloudflare phải hiển thị bước cài đặt bằng npm. Đặt build variable `SITE_URL=https://www.bbkowloon.com` và `CLOUDFLARE_D1_DATABASE_ID` trong Cloudflare.
 
 Trong CI, dùng `CLOUDFLARE_API_TOKEN` và `CLOUDFLARE_ACCOUNT_ID` thay cho `wrangler login`. Sau khi Worker được tạo, gắn custom domain trong Cloudflare Dashboard.
 

@@ -18,7 +18,9 @@
     "deploy:cloudflare": "wrangler deploy --config dist/server/wrangler.json",
     "check": "npm run lint && npm run build:node",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "db:generate": "drizzle-kit generate"
+    "db:generate": "drizzle-kit generate",
+    "test:d1": "node scripts/test-cms-d1-state.mjs",
+    "test:e2e": "node scripts/test-e2e-worker.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",

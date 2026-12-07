@@ -16,8 +16,14 @@ type SessionPayload = {
   exp: number;
 };
 
+// Known placeholders would let anyone forge an admin session cookie.
+const insecureSecrets = new Set(["", "change-this-before-production", localDevelopmentSecret]);
+
 function sessionSecret() {
-  return process.env.AUTH_SECRET || localDevelopmentSecret;
+  const configured = process.env.AUTH_SECRET?.trim() || "";
+  if (!insecureSecrets.has(configured)) return configured;
+  if (process.env.NODE_ENV !== "production") return localDevelopmentSecret;
+  throw new Error("AUTH_SECRET must be set to a long random value in production.");
 }
 
 function signature(payload: string) {
