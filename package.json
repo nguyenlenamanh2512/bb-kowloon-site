@@ -61,10 +61,5 @@
     "typescript": "5.9.3",
     "wrangler": "4.171.1"
   },
-  "type": "module",
-  "overrides": {
-    "miniflare": {
-      "sharp": "0.35.4"
-    }
-  }
+  "type": "module"
 }
