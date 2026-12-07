@@ -15,7 +15,6 @@
 
 # next.js
 /.next/
-/.vinext/
 /out/
 
 # misc
@@ -48,3 +47,8 @@ next-env.d.ts
 /outputs/
 /work/
 /storage/
+
+# Cloudflare local secrets and OpenNext output
+.dev.vars*
+/.open-next/
+*.tsbuildinfo

@@ -1,4 +1,4 @@
-const DEFAULT_SITE_URL = "https://www.bbKowloon.com";
+const DEFAULT_SITE_URL = "https://www.bbkowloon.com";
 
 export function getSiteUrl(): string {
   const configuredUrl = process.env.SITE_URL?.trim();

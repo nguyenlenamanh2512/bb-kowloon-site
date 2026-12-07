@@ -11,6 +11,14 @@ import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises
 import path from "node:path";
 
 import { projects } from "@/data/projects";
+import {
+  appendAuthAudit,
+  CmsWriteConflictError,
+  readState,
+  writeState,
+  type AuthAuditEvent,
+} from "@/lib/cms-d1-state";
+import { getD1Binding } from "@/lib/runtime-env";
 import type {
   CmsDatabase,
   CmsPost,
@@ -25,6 +33,8 @@ const dataDirectory =
   process.env.DATA_DIR || path.join(process.cwd(), "storage");
 const databasePath = path.join(dataDirectory, "cms-data.json");
 const authAuditPath = path.join(dataDirectory, "auth-audit.log");
+const CMS_STATE_KEY = "cms";
+const MAX_WRITE_ATTEMPTS = 3;
 let writeQueue: Promise<unknown> = Promise.resolve();
 
 export const MIN_PASSWORD_LENGTH = 12;
@@ -32,7 +42,8 @@ const MAX_LOGIN_FAILURES = 5;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const LOGIN_ATTEMPT_RETENTION_MS = 24 * 60 * 60 * 1000;
-const MAX_LOGIN_ATTEMPT_BUCKETS = 5_000;
+// Buckets live in the single CMS row (D1 caps a row near 2 MB); ~250 B each.
+const MAX_LOGIN_ATTEMPT_BUCKETS = 1_000;
 const DUMMY_PASSWORD_SALT = "4f82b37c2195a71b8c53599f6f10df68";
 
 export type AuthenticationContext = {
@@ -41,7 +52,7 @@ export type AuthenticationContext = {
 };
 
 export type AuthenticationResult =
-  | { status: "success"; user: PublicUser }
+  | { status: "success"; user: PublicUser; passwordVersion: string }
   | { status: "invalid" }
   | { status: "locked"; retryAfterSeconds: number };
 
@@ -53,6 +64,10 @@ function validatePassword(password: string) {
 
 function hashPassword(password: string, salt: string) {
   return scryptSync(password, salt, 64).toString("hex");
+}
+
+function passwordVersion(user: CmsUser) {
+  return createHash("sha256").update(user.passwordSalt).digest("base64url").slice(0, 16);
 }
 
 function createPassword(password: string) {
@@ -241,7 +256,7 @@ async function persist(database: CmsDatabase) {
   }
 }
 
-async function readDatabase(): Promise<CmsDatabase> {
+async function readDatabaseFile(): Promise<CmsDatabase> {
   try {
     const raw = await readFile(databasePath, "utf8");
     const database = JSON.parse(raw) as CmsDatabase;
@@ -256,13 +271,55 @@ async function readDatabase(): Promise<CmsDatabase> {
   }
 }
 
+type LoadedDatabase =
+  | { database: CmsDatabase; db: null; revision: null }
+  | { database: CmsDatabase; db: D1Database; revision: number };
+
+// Cloudflare: one D1 row. Node/Docker: cms-data.json on disk.
+async function loadDatabase(): Promise<LoadedDatabase> {
+  const db = await getD1Binding();
+  if (!db) return { database: await readDatabaseFile(), db: null, revision: null };
+
+  const stored = await readState<CmsDatabase>(db, CMS_STATE_KEY);
+  if (stored && !addBootstrapAdminIfNeeded(stored.value)) {
+    return { database: stored.value, db, revision: stored.revision };
+  }
+  const database = stored?.value ?? initialDatabase();
+  try {
+    const revision = await writeState(db, CMS_STATE_KEY, database, stored?.revision ?? null);
+    return { database, db, revision };
+  } catch (error) {
+    if (!(error instanceof CmsWriteConflictError)) throw error;
+    return loadDatabase(); // another request initialised it first; use theirs
+  }
+}
+
+async function readDatabase(): Promise<CmsDatabase> {
+  return (await loadDatabase()).database;
+}
+
 async function mutate<T>(operation: (database: CmsDatabase) => T | Promise<T>) {
-  const next = writeQueue.then(async () => {
-    const database = await readDatabase();
-    const result = await operation(database);
-    await persist(database);
-    return result;
-  });
+  const run = async () => {
+    for (let attempt = 1; ; attempt++) {
+      const loaded = await loadDatabase();
+      const result = await operation(loaded.database);
+      if (!loaded.db) {
+        await persist(loaded.database);
+        return result;
+      }
+      try {
+        await writeState(loaded.db, CMS_STATE_KEY, loaded.database, loaded.revision);
+        return result;
+      } catch (error) {
+        // Another isolate wrote first: re-run the operation on the fresh data.
+        if (!(error instanceof CmsWriteConflictError) || attempt >= MAX_WRITE_ATTEMPTS) throw error;
+      }
+    }
+  };
+  // On D1 the revision check serialises writers; a promise chain shared across Worker requests
+  // could hang every later write if one request is cancelled. The queue is only for the file store.
+  if (await getD1Binding()) return run();
+  const next = writeQueue.then(run);
   writeQueue = next.catch(() => undefined);
   return next;
 }
@@ -305,16 +362,13 @@ function cleanupLoginAttempts(attempts: Record<string, LoginAttemptState>, now: 
     .forEach(([key]) => delete attempts[key]);
 }
 
-type AuthAuditEvent = {
-  timestamp: string;
-  outcome: "success" | "invalid" | "locked";
-  username: string;
-  ipAddress: string;
-  userAgent: string;
-};
-
 async function writeAuthAudit(event: AuthAuditEvent) {
   try {
+    const db = await getD1Binding();
+    if (db) {
+      await appendAuthAudit(db, event);
+      return;
+    }
     await mkdir(dataDirectory, { recursive: true });
     await appendFile(authAuditPath, `${JSON.stringify(event)}\n`, {
       encoding: "utf8",
@@ -340,7 +394,8 @@ export async function authenticateUser(
     const attempts = database.loginSecurity.attempts;
     cleanupLoginAttempts(attempts, now);
 
-    const accountKey = loginBucketKey("account", normalizedUsername || "empty");
+    // Per account *from this IP*: a stranger elsewhere cannot keep a known account locked out.
+    const accountKey = loginBucketKey("account", `${normalizedUsername || "empty"}|${ipAddress}`);
     const ipKey = loginBucketKey("ip", ipAddress);
     const lockMilliseconds = Math.max(
       activeLockMilliseconds(attempts[accountKey], now),
@@ -388,7 +443,7 @@ export async function authenticateUser(
     delete attempts[accountKey];
     delete attempts[ipKey];
     return {
-      result: { status: "success", user: safeUser(user) } satisfies AuthenticationResult,
+      result: { status: "success", user: safeUser(user), passwordVersion: passwordVersion(user) } satisfies AuthenticationResult,
       outcome: "success" as const,
     };
   });
@@ -403,10 +458,10 @@ export async function authenticateUser(
   return authentication.result;
 }
 
-export async function getUserById(id: string) {
+export async function getSessionUser(id: string, sessionPasswordVersion: string) {
   const database = await readDatabase();
   const user = database.users.find((candidate) => candidate.id === id);
-  return user ? safeUser(user) : null;
+  return user && passwordVersion(user) === sessionPasswordVersion ? safeUser(user) : null;
 }
 
 export async function listUsers() {
