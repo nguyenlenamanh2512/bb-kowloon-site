@@ -1,20 +1,27 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "bb-kowloon",
+  "account_id": "4f1ce55b12e7bd90f5343a1c293c38a6",
   "main": ".open-next/worker.js",
   // >= 2025-04-01 fills process.env from vars/secrets (AUTH_SECRET, SITE_URL, CMS_BOOTSTRAP_*).
   "compatibility_date": "2026-05-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
   "observability": { "enabled": true },
+  // Routes on the existing proxied DNS records: no DNS change, and removing them sends traffic back to the old origin.
+  "routes": [
+    { "pattern": "bbkowloon.com/*", "zone_name": "bbkowloon.com" },
+    { "pattern": "www.bbkowloon.com/*", "zone_name": "bbkowloon.com" }
+  ],
+  "workers_dev": true,
+  "preview_urls": false,
   // Runtime value for dynamic pages. robots.txt/sitemap.xml are prerendered with the build-time SITE_URL (default is the same).
   "vars": { "SITE_URL": "https://www.bbkowloon.com" },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "bb-kowloon-cms",
-      // Replace with the id printed by `wrangler d1 create bb-kowloon-cms` before deploying.
-      "database_id": "00000000-0000-4000-8000-000000000000",
+      "database_id": "fafcd76e-d03d-4181-a9e2-e3ce3c1c777d",
       "migrations_dir": "migrations"
     }
   ],
